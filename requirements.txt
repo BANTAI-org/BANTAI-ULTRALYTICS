@@ -8,3 +8,4 @@ redis>=5.0.0
 docker>=7.0.0
 scipy>=1.11.0
 requests>=2.31.0
+PyJWT[crypto]>=2.8.0

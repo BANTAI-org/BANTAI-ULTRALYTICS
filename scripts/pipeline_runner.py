@@ -9,6 +9,7 @@ import time
 import signal
 import logging
 import json
+import math
 import tempfile
 import subprocess
 import threading
@@ -19,11 +20,13 @@ from datetime import datetime
 
 import cv2
 import numpy as np
+import jwt
 from ultralytics import YOLO
 import redis
 import requests
 
 from bytetrack import ByteTracker
+from service_jwt import sign_service_jwt
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,11 +51,18 @@ class PipelineConfig:
     track_thresh: float = 0.5
     track_buffer: int = 30
     match_thresh: float = 0.8
-    # Evidence upload (R3)
+    # Evidence upload (R2)
     evidence_upload_enabled: bool = False
     evidence_api_base_url: Optional[str] = None
-    evidence_upload_token: Optional[str] = None
-    incident_id: Optional[str] = None
+    evidence_api_prefix: str = '/api/v1'
+    evidence_jwt_private_key: Optional[str] = None
+    evidence_jwt_algorithm: str = 'RS256'
+    evidence_jwt_issuer: Optional[str] = None
+    evidence_jwt_audience: Optional[str] = None
+    evidence_jwt_subject: Optional[str] = None
+    evidence_jwt_ttl_seconds: int = 300
+    evidence_jwt_key_id: Optional[str] = None
+    session_context: Optional[Dict[str, Any]] = None
     evidence_no_detect_timeout: float = 5.0  # seconds
     evidence_pre_buffer_seconds: float = 10.0  # keep buffer before first detection
     evidence_use_nvdec: bool = True  # prefer hardware decode (nvdec)
@@ -92,58 +102,197 @@ class StreamHealthMonitor:
 
 
 class EvidenceUploader:
-    """Handle evidence clipping and multipart upload to NestJS/R3."""
+    """Handle evidence clipping and multipart upload to NestJS/R2."""
     
     def __init__(self, config: PipelineConfig):
         self.config = config
-        self.enabled = config.evidence_upload_enabled and config.evidence_api_base_url
+        self.enabled = bool(
+            config.evidence_upload_enabled and config.evidence_api_base_url
+        )
         self.session = requests.Session()
-        if config.evidence_upload_token:
-            self.session.headers.update({'Authorization': f'Bearer {config.evidence_upload_token}'})
-        
-    def initiate_multipart(self, file_name: str, content_type: str = 'video/mp4') -> Optional[Dict[str, Any]]:
+
+    def _api_url(self, path: str) -> str:
+        base_url = self.config.evidence_api_base_url.rstrip('/')
+        prefix = self.config.evidence_api_prefix.strip('/')
+        if prefix and not base_url.endswith(f'/{prefix}'):
+            base_url = f'{base_url}/{prefix}'
+        return f'{base_url}{path}'
+
+    def _auth_headers(
+        self,
+        context: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, str]]:
+        config = self.config
+        if (
+            context is None
+            or not isinstance(context.get('user_id'), str)
+            or not isinstance(context.get('device_id'), str)
+        ):
+            logger.error("No rider/device identity is available for service JWT")
+            return None
+
         try:
-            url = f"{self.config.evidence_api_base_url}/storage/evidence/multipart/initiate"
-            params = {}
-            if self.config.incident_id:
-                params['incidentId'] = self.config.incident_id
-            resp = self.session.post(url, json={'fileName': file_name, 'contentType': content_type}, params=params)
+            token = sign_service_jwt(
+                private_key=config.evidence_jwt_private_key or '',
+                algorithm=config.evidence_jwt_algorithm,
+                issuer=config.evidence_jwt_issuer or '',
+                audience=config.evidence_jwt_audience or '',
+                subject=config.evidence_jwt_subject or '',
+                ttl_seconds=config.evidence_jwt_ttl_seconds,
+                user_id=context['user_id'],
+                device_id=context['device_id'],
+                key_id=config.evidence_jwt_key_id,
+            )
+        except (jwt.PyJWTError, TypeError, ValueError) as error:
+            logger.error("Could not sign service JWT: %s", error)
+            return None
+        return {'Authorization': f'Bearer {token}'}
+
+    def _has_active_session(self, context: Optional[Dict[str, Any]]) -> bool:
+        return bool(context and context.get('active') is True)
+
+    def _validate_active_context(
+        self,
+        context: Optional[Dict[str, Any]],
+        threat_type: Optional[str],
+        confidence: Optional[float],
+    ) -> bool:
+        if not self._has_active_session(context) or context is None:
+            logger.error("No active Pi session context for evidence")
+            return False
+        location = context.get('location')
+        if (
+            not isinstance(context.get('user_id'), str)
+            or not context['user_id'].strip()
+            or not isinstance(context.get('device_id'), str)
+            or not context['device_id'].strip()
+            or not isinstance(location, dict)
+            or not isinstance(location.get('latitude'), (int, float))
+            or isinstance(location.get('latitude'), bool)
+            or not math.isfinite(location.get('latitude'))
+            or not -90 <= location.get('latitude') <= 90
+            or not isinstance(location.get('longitude'), (int, float))
+            or isinstance(location.get('longitude'), bool)
+            or not math.isfinite(location.get('longitude'))
+            or not -180 <= location.get('longitude') <= 180
+            or threat_type not in ('GUN', 'BLADE')
+            or not isinstance(confidence, (int, float))
+            or isinstance(confidence, bool)
+            or not math.isfinite(confidence)
+            or not 0 <= confidence <= 1
+        ):
+            logger.error("Incomplete Pi ride context; refusing incident evidence")
+            return False
+        return True
+
+    def initiate_multipart(
+        self,
+        file_name: str,
+        content_type: str = 'video/mp4',
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            url = self._api_url('/storage/edge/evidence/multipart/initiate')
+            if not context or not isinstance(context.get('device_id'), str):
+                logger.error("Missing device serial for edge multipart initiation")
+                return None
+            body = {
+                'hardware_serial': context['device_id'].strip(),
+                'fileName': file_name,
+                'contentType': content_type,
+            }
+            headers = self._auth_headers(context)
+            if headers is None:
+                return None
+            resp = self.session.post(
+                url,
+                json=body,
+                headers=headers,
+                timeout=30,
+            )
             resp.raise_for_status()
             return resp.json()
-        except Exception as e:
+        except requests.RequestException as e:
             logger.error(f"Failed to initiate multipart upload: {e}")
             return None
     
-    def sign_parts(self, key: str, upload_id: str, part_numbers: List[int]) -> Optional[List[Dict[str, Any]]]:
+    def sign_parts(
+        self,
+        key: str,
+        upload_id: str,
+        part_numbers: List[int],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
         try:
-            url = f"{self.config.evidence_api_base_url}/storage/evidence/multipart/sign-parts"
-            resp = self.session.post(url, json={'key': key, 'uploadId': upload_id, 'partNumbers': part_numbers})
+            url = self._api_url('/storage/edge/evidence/multipart/sign-parts')
+            headers = self._auth_headers(context)
+            if headers is None:
+                return None
+            resp = self.session.post(
+                url,
+                json={
+                    'key': key,
+                    'uploadId': upload_id,
+                    'partNumbers': part_numbers,
+                },
+                headers=headers,
+                timeout=30,
+            )
             resp.raise_for_status()
             data = resp.json()
             return data.get('urls') or data
-        except Exception as e:
+        except requests.RequestException as e:
             logger.error(f"Failed to sign parts: {e}")
             return None
     
-    def complete_multipart(self, key: str, upload_id: str, parts: List[Dict[str, Any]]) -> bool:
+    def complete_multipart(
+        self,
+        key: str,
+        upload_id: str,
+        parts: List[Dict[str, Any]],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         try:
-            url = f"{self.config.evidence_api_base_url}/storage/evidence/multipart/complete"
-            resp = self.session.post(url, json={'key': key, 'uploadId': upload_id, 'parts': parts})
+            url = self._api_url('/storage/edge/evidence/multipart/complete')
+            headers = self._auth_headers(context)
+            if headers is None:
+                return False
+            resp = self.session.post(
+                url,
+                json={
+                    'key': key,
+                    'uploadId': upload_id,
+                    'parts': parts,
+                },
+                headers=headers,
+                timeout=30,
+            )
             resp.raise_for_status()
             return True
-        except Exception as e:
+        except requests.RequestException as e:
             logger.error(f"Failed to complete multipart upload: {e}")
             return False
     
-    def upload_file_multipart(self, file_path: str, file_name: Optional[str] = None) -> bool:
+    def upload_file_multipart(
+        self,
+        file_path: str,
+        file_name: Optional[str] = None,
+        context: Optional[Dict[str, Any]] = None,
+        threat_type: Optional[str] = None,
+        confidence: Optional[float] = None,
+    ) -> bool:
         if not self.enabled:
             logger.warning("Evidence upload disabled or missing config")
+            return False
+        if not self._validate_active_context(context, threat_type, confidence):
+            return False
+        if self._auth_headers(context) is None:
             return False
         if not os.path.exists(file_path):
             logger.error(f"Evidence file not found: {file_path}")
             return False
         file_name = file_name or os.path.basename(file_path)
-        init = self.initiate_multipart(file_name)
+        init = self.initiate_multipart(file_name, context=context)
         if not init:
             return False
         upload_id = init.get('uploadId')
@@ -151,7 +300,6 @@ class EvidenceUploader:
         if not upload_id or not key:
             logger.error(f"Invalid initiate response: {init}")
             return False
-        file_size = os.path.getsize(file_path)
         part_size = 5 * 1024 * 1024  # 5MB
         part_numbers = []
         with open(file_path, 'rb') as f:
@@ -162,7 +310,7 @@ class EvidenceUploader:
                     break
                 part_numbers.append(i)
                 i += 1
-        urls_info = self.sign_parts(key, upload_id, part_numbers)
+        urls_info = self.sign_parts(key, upload_id, part_numbers, context=context)
         if not urls_info or len(urls_info) != len(part_numbers):
             logger.error("Failed to get presigned URLs for all parts")
             return False
@@ -172,16 +320,63 @@ class EvidenceUploader:
                 chunk = f.read(part_size)
                 url = urls_info[idx].get('url') if isinstance(urls_info[idx], dict) else urls_info[idx]
                 try:
-                    resp = requests.put(url, data=chunk)
+                    resp = requests.put(url, data=chunk, timeout=60)
                     resp.raise_for_status()
                     etag = resp.headers.get('ETag') or resp.headers.get('etag')
-                    if etag and etag.startswith('"') and etag.endswith('"'):
-                        etag = etag[1:-1]
-                    parts.append({'partNumber': pn, 'etag': etag or ''})
-                except Exception as e:
+                    parts.append({'PartNumber': pn, 'ETag': etag or ''})
+                except requests.RequestException as e:
                     logger.error(f"Failed to upload part {pn}: {e}")
                     return False
-        return self.complete_multipart(key, upload_id, parts)
+        if not self.complete_multipart(key, upload_id, parts, context=context):
+            return False
+        return self.create_incident(
+            key,
+            context,
+            threat_type,
+            confidence,
+        )
+
+    def create_incident(
+        self,
+        evidence_key: str,
+        context: Optional[Dict[str, Any]],
+        threat_type: Optional[str],
+        confidence: Optional[float],
+    ) -> bool:
+        if (
+            not self._validate_active_context(context, threat_type, confidence)
+            or context is None
+        ):
+            return False
+        headers = self._auth_headers(context)
+        if headers is None:
+            return False
+        location = context.get('location')
+        try:
+            response = self.session.post(
+                self._api_url('/incidents/edge'),
+                json={
+                    'trigger_source': 'EDGE_AI',
+                    'hardware_serial': context['device_id'].strip(),
+                    'threat_type': threat_type,
+                    'threat_category': 'HAZARD',
+                    'confidence_level': confidence,
+                    'location': {
+                        'latitude': location['latitude'],
+                        'longitude': location['longitude'],
+                    },
+                    'evidence': [
+                        {'key': evidence_key, 'type': 'video'},
+                    ],
+                },
+                headers=headers,
+                timeout=30,
+            )
+            response.raise_for_status()
+            return True
+        except requests.RequestException as error:
+            logger.error("Failed to create service-authenticated EDGE_AI incident: %s", error)
+            return False
 
 
 class MLPipeline:
@@ -206,6 +401,9 @@ class MLPipeline:
         self.recording_evidence = False
         self.evidence_clip_path: Optional[str] = None
         self.evidence_writer = None
+        self.evidence_context: Optional[Dict[str, Any]] = None
+        self.evidence_threat_type: Optional[str] = None
+        self.evidence_confidence: Optional[float] = None
         self.buffer_max_seconds = max(30.0, config.evidence_pre_buffer_seconds + 60.0)
         
         if threading.current_thread() is threading.main_thread():
@@ -318,9 +516,41 @@ class MLPipeline:
         self.running = True
         logger.info("Pipeline initialized successfully")
         
-    def _update_evidence_buffer(self, frame: np.ndarray, has_detection: bool, ts: float):
+    def _armed_detections(self, results) -> List[Dict[str, Any]]:
+        detections = []
+        for box in results.boxes:
+            class_id = int(box.cls[0])
+            class_name = str(results.names[class_id]).strip().lower()
+            if 'gun' in class_name or 'firearm' in class_name:
+                threat_type = 'GUN'
+            elif 'knife' in class_name or 'blade' in class_name:
+                threat_type = 'BLADE'
+            else:
+                continue
+            detections.append({
+                'threat_type': threat_type,
+                'confidence': float(box.conf[0]),
+            })
+        return detections
+
+    def _snapshot_session_context(self) -> Optional[Dict[str, Any]]:
+        context = self.config.session_context
+        if not context or context.get('active') is not True:
+            return None
+        snapshot = dict(context)
+        location = context.get('location')
+        snapshot['location'] = dict(location) if isinstance(location, dict) else None
+        return snapshot
+
+    def _update_evidence_buffer(
+        self,
+        frame: np.ndarray,
+        armed_detections: List[Dict[str, Any]],
+        ts: float,
+    ):
         if not self.evidence_uploader or not self.evidence_uploader.enabled:
             return
+        has_detection = bool(armed_detections)
         # Add to buffer (ring buffer)
         self.frame_buffer.append((ts, frame.copy()))
         # Trim buffer
@@ -330,9 +560,22 @@ class MLPipeline:
                 self.frame_buffer.pop(0)
         if has_detection:
             self.last_detection_time = ts
+            if self.evidence_context is None:
+                self.evidence_context = self._snapshot_session_context()
+            strongest_detection = max(
+                armed_detections,
+                key=lambda detection: detection['confidence'],
+            )
+            if (
+                self.evidence_confidence is None
+                or strongest_detection['confidence'] > self.evidence_confidence
+            ):
+                self.evidence_threat_type = strongest_detection['threat_type']
+                self.evidence_confidence = strongest_detection['confidence']
             if not self.recording_evidence:
                 self.first_detection_time = ts
                 self.recording_evidence = True
+                self.evidence_context = self._snapshot_session_context()
                 logger.info(f"Evidence recording started at {ts}")
                 # Start evidence writer from buffered frames if possible
                 self._start_evidence_writer(ts)
@@ -381,15 +624,26 @@ class MLPipeline:
                 self.evidence_writer.release()
                 self.evidence_writer = None
             clip_path = self.evidence_clip_path
+            context = self.evidence_context
+            threat_type = self.evidence_threat_type
+            confidence = self.evidence_confidence
             self.recording_evidence = False
             self.first_detection_time = None
             self.last_detection_time = None
             self.evidence_clip_path = None
+            self.evidence_context = None
+            self.evidence_threat_type = None
+            self.evidence_confidence = None
             if clip_path and os.path.exists(clip_path) and self.evidence_uploader:
                 logger.info(f"Uploading evidence clip: {clip_path}")
                 # Try to upload in background thread would be better, but keep simple
                 try:
-                    self.evidence_uploader.upload_file_multipart(clip_path)
+                    self.evidence_uploader.upload_file_multipart(
+                        clip_path,
+                        context=context,
+                        threat_type=threat_type,
+                        confidence=confidence,
+                    )
                 except Exception as e:
                     logger.error(f"Evidence upload failed: {e}")
                 finally:
@@ -405,10 +659,10 @@ class MLPipeline:
         results = self.model(frame, verbose=False)[0]
         
         annotated_frame = frame.copy()
-        has_detection = False
+        armed_detections = self._armed_detections(results)
+        has_detection = bool(armed_detections)
         
         if self.config.enable_tracking and len(results.boxes) > 0:
-            has_detection = True
             # Prepare detections for ByteTrack: [x1, y1, x2, y2, score, class_id]
             detections = []
             for box in results.boxes:
@@ -471,7 +725,6 @@ class MLPipeline:
             self.redis.hset(f'pipeline:{self.config.pipeline_id}:detections', mapping=detection_data)
             
         elif len(results.boxes) > 0:
-            has_detection = True
             # No tracking - just draw detections
             for box in results.boxes:
                 x1, y1, x2, y2 = map(int, box.xyxy[0])
@@ -504,7 +757,7 @@ class MLPipeline:
         # Evidence handling
         try:
             ts = time.time()
-            self._update_evidence_buffer(frame, has_detection, ts)
+            self._update_evidence_buffer(frame, armed_detections, ts)
             self._write_evidence_frame(frame)
         except Exception as e:
             logger.error(f"Evidence handling error: {e}")
@@ -622,8 +875,14 @@ def load_config_from_env() -> PipelineConfig:
         match_thresh=float(os.getenv('MATCH_THRESH', '0.8')),
         evidence_upload_enabled=os.getenv('EVIDENCE_UPLOAD_ENABLED', 'false').lower() == 'true',
         evidence_api_base_url=os.getenv('EVIDENCE_API_BASE_URL') or os.getenv('NESTJS_API_URL') or os.getenv('API_BASE_URL'),
-        evidence_upload_token=os.getenv('EVIDENCE_UPLOAD_TOKEN') or os.getenv('API_TOKEN'),
-        incident_id=os.getenv('INCIDENT_ID'),
+        evidence_api_prefix=os.getenv('EVIDENCE_API_PREFIX', '/api/v1'),
+        evidence_jwt_private_key=os.getenv('EVIDENCE_JWT_PRIVATE_KEY'),
+        evidence_jwt_algorithm=os.getenv('EVIDENCE_JWT_ALGORITHM', 'RS256'),
+        evidence_jwt_issuer=os.getenv('EVIDENCE_JWT_ISSUER'),
+        evidence_jwt_audience=os.getenv('EVIDENCE_JWT_AUDIENCE'),
+        evidence_jwt_subject=os.getenv('EVIDENCE_JWT_SUBJECT'),
+        evidence_jwt_ttl_seconds=int(os.getenv('EVIDENCE_JWT_TTL_SECONDS', '300')),
+        evidence_jwt_key_id=os.getenv('EVIDENCE_JWT_KEY_ID'),
         evidence_no_detect_timeout=float(os.getenv('EVIDENCE_NO_DETECT_TIMEOUT', '5.0')),
         evidence_pre_buffer_seconds=float(os.getenv('EVIDENCE_PRE_BUFFER_SECONDS', '10.0')),
         evidence_use_nvdec=os.getenv('EVIDENCE_USE_NVDEC', 'true').lower() == 'true',

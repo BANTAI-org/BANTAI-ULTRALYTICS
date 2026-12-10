@@ -148,7 +148,7 @@ When primary stream recovers:
 ### 5. Evidence Capture & Upload
 - On first detection, buffer from start of detection window (pre-buffer configurable)
 - While detections continue, extend clip
-- After 5 seconds with no detection (`EVIDENCE_NO_DETECT_TIMEOUT`), clip is finalized and uploaded via multipart to NestJS R3 (`/storage/evidence/multipart/*`) to R2
+- After 5 seconds with no detection (`EVIDENCE_NO_DETECT_TIMEOUT`), clip is finalized and uploaded via service-authenticated multipart to NestJS (`/storage/edge/evidence/multipart/*`) to R2
 - Uses NVDEC for decode when enabled; supports TURN streams via env config
 
 ## Bytecode Compilation

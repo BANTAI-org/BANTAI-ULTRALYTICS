@@ -1,10 +1,10 @@
 """Run both YOLO pipelines directly from Cloudflare SFU WebRTC tracks."""
 import asyncio
 import logging
+import math
 import os
 import queue
 import threading
-import time
 
 import numpy as np
 from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
@@ -61,17 +61,54 @@ class FrameSource:
         self.closed = True
 
 
-def signaling(method, path, **kwargs):
+def signaling(method, path, timeout=40, **kwargs):
     response = requests.request(
         method, f"{os.environ['PI_API_URL'].rstrip('/')}{path}",
         headers={"CF-Access-Client-Id": os.environ["CF_ACCESS_CLIENT_ID"],
                  "CF-Access-Client-Secret": os.environ["CF_ACCESS_CLIENT_SECRET"]},
-        timeout=40, **kwargs)
+        timeout=timeout, **kwargs)
     if not response.ok:
         error = requests.HTTPError(f"{response.status_code} {response.reason}: {response.text[:500]}")
         error.response = response
         raise error
     return response.json() if response.content else {}
+
+
+def refresh_session_context(pipelines):
+    session_context = None
+    try:
+        context = signaling("GET", "/api/session/context", timeout=5)
+        location = context.get("location") if context.get("active") else None
+        if (
+            isinstance(context.get("user_id"), str)
+            and context["user_id"].strip()
+            and isinstance(context.get("device_id"), str)
+            and context["device_id"].strip()
+            and isinstance(location, dict)
+            and isinstance(location.get("latitude"), (int, float))
+            and not isinstance(location.get("latitude"), bool)
+            and math.isfinite(location["latitude"])
+            and -90 <= location["latitude"] <= 90
+            and isinstance(location.get("longitude"), (int, float))
+            and not isinstance(location.get("longitude"), bool)
+            and math.isfinite(location["longitude"])
+            and -180 <= location["longitude"] <= 180
+        ):
+            session_context = {
+                "active": True,
+                "user_id": context["user_id"],
+                "device_id": context["device_id"],
+                "location": {
+                    "latitude": location["latitude"],
+                    "longitude": location["longitude"],
+                },
+            }
+    except requests.RequestException as error:
+        logger.warning("Could not refresh Pi session context: %s", error)
+
+    for pipeline in pipelines:
+        pipeline.config.session_context = session_context
+
 
 async def create_subscription_with_retry(publisher_id, attempts=20, delay=2):
     for attempt in range(1, attempts + 1):
@@ -146,8 +183,13 @@ async def run():
                 "output_stream_url": os.getenv(f"STREAM_{index + 1}_OUTPUT_URL")})
             pipeline = MLPipeline(config, frame_source=sources[name])
             pipelines.append(pipeline)
-            thread = threading.Thread(target=pipeline.run, name=f"ml-{name}", daemon=True)
-            threads.append(thread)
+            threads.append(threading.Thread(
+                target=pipeline.run,
+                name=f"ml-{name}",
+                daemon=True,
+            ))
+        refresh_session_context(pipelines)
+        for thread in threads:
             thread.start()
 
         publication = signaling("POST", "/api/sfu/publish")
@@ -207,6 +249,7 @@ async def run():
         logger.info("Direct SFU frames feeding YOLO cam0 and cam1; no RTSP input bridge")
         while True:
             await asyncio.sleep(5)
+            refresh_session_context(pipelines)
             for name, thread in zip(("cam0", "cam1"), threads):
                 if not thread.is_alive():
                     raise RuntimeError(
