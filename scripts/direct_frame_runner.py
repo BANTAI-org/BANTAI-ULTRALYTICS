@@ -1,5 +1,6 @@
 """Run both YOLO pipelines directly from Cloudflare SFU WebRTC tracks."""
 import asyncio
+import hashlib
 import logging
 import math
 import os
@@ -15,6 +16,11 @@ from pipeline_runner import MLPipeline, load_config_from_env
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("direct-frame-runner")
+if os.getenv("SFU_PROTOCOL_DEBUG", "0").strip().lower() in {"1", "true", "yes", "on"}:
+    logging.getLogger("aiortc.rtcdtlstransport").setLevel(logging.DEBUG)
+    logging.getLogger("aiortc.rtcpeerconnection").setLevel(logging.INFO)
+    logging.getLogger("aioice").setLevel(logging.INFO)
+    logger.info("SFU DTLS transport debug enabled; SDP and ICE/TURN protocol dumps remain disabled")
 
 
 class FrameSource:
@@ -110,10 +116,13 @@ def refresh_session_context(pipelines):
         pipeline.config.session_context = session_context
 
 
-async def create_subscription_with_retry(publisher_id, attempts=20, delay=2):
+async def create_subscription_with_retry(publisher_id, attempts=20, delay=2, tracks=("cam0", "cam1")):
     for attempt in range(1, attempts + 1):
         try:
-            return signaling("POST", "/api/sfu/subscribe", json={"publisher_session_id": publisher_id})
+            return signaling("POST", "/api/sfu/subscribe", json={
+                "publisher_session_id": publisher_id,
+                "tracks": list(tracks),
+            })
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
             body = exc.response.text if exc.response is not None else str(exc)
@@ -149,9 +158,58 @@ def log_peer_connection(pc, label):
     async def on_connection_state():
         logger.info("SFU %s peer connection state: %s", label, pc.connectionState)
 
-async def wait_for_connection(pc, timeout=30):
+def log_redacted_sdp_transport(label, sdp):
+    """Log SDP transport roles and fingerprint hashes without ICE secrets."""
+    sections = []
+    current = {"mid": "session", "setup": [], "fingerprints": [], "ice_ufrag": False, "ice_pwd": False}
+    for line in sdp.splitlines():
+        if line.startswith("m="):
+            sections.append(current)
+            current = {"mid": "unknown", "setup": [], "fingerprints": [], "ice_ufrag": False, "ice_pwd": False}
+        elif line.startswith("a=mid:"):
+            current["mid"] = line[6:]
+        elif line.startswith("a=setup:"):
+            current["setup"].append(line[8:])
+        elif line.startswith("a=fingerprint:"):
+            fingerprint = line[len("a=fingerprint:"):]
+            current["fingerprints"].append(hashlib.sha256(fingerprint.encode("ascii")).hexdigest()[:12])
+        elif line.startswith("a=ice-ufrag:"):
+            current["ice_ufrag"] = True
+        elif line.startswith("a=ice-pwd:"):
+            current["ice_pwd"] = True
+    sections.append(current)
+    session = sections[0] if sections and sections[0]["mid"] == "session" else None
+    media_sections = [section for section in sections if section["mid"] != "session"]
+    logger.info("SFU subscriber %s SDP transport summary: ice_lite=%s", label,
+                any(line == "a=ice-lite" for line in sdp.splitlines()))
+    for section in media_sections:
+        setups = section["setup"] or (session["setup"] if session else [])
+        fingerprints = section["fingerprints"] or (session["fingerprints"] if session else [])
+        logger.info(
+            "SFU subscriber %s SDP MID %s: setup=%s fingerprints_sha256=%s ice_ufrag_present=%s ice_pwd_present=%s",
+            label, section["mid"], setups, fingerprints,
+            section["ice_ufrag"] or bool(session and session["ice_ufrag"]),
+            section["ice_pwd"] or bool(session and session["ice_pwd"]),
+        )
+
+def log_dtls_roles(pc):
+    roles = []
+    for transceiver in pc.getTransceivers():
+        transport = transceiver.receiver.transport
+        roles.append({
+            "mid": transceiver.mid,
+            "dtls_role": getattr(transport, "_role", None),
+            "dtls_state": getattr(transport, "state", None),
+        })
+    logger.info("SFU subscriber negotiated DTLS roles: %s", roles)
+
+async def wait_for_connection(pc, timeout=60):
     logger.info("SFU subscriber waiting for connection (ICE=%s, peer=%s)", pc.iceConnectionState, pc.connectionState)
-    if pc.connectionState == "connected":
+    if pc.connectionState in ("connected", "failed", "closed"):
+        if pc.connectionState != "connected":
+            raise RuntimeError(
+                f"SFU subscriber ended in state {pc.connectionState} (ICE={pc.iceConnectionState})"
+            )
         return
     event = asyncio.Event()
 
@@ -160,24 +218,70 @@ async def wait_for_connection(pc, timeout=30):
         if pc.connectionState in ("connected", "failed", "closed"):
             event.set()
 
+    # State may change between the initial check and listener registration.
+    # Recheck after attaching the listener so a terminal transition cannot be missed.
+    if pc.connectionState in ("connected", "failed", "closed"):
+        event.set()
+
     try:
         await asyncio.wait_for(event.wait(), timeout)
     except asyncio.TimeoutError:
-        logger.error("SFU subscriber connection timed out (ICE=%s, peer=%s)", pc.iceConnectionState, pc.connectionState)
+        transports = [
+            f"mid={transceiver.mid}:dtls={transceiver.receiver.transport.state}"
+            for transceiver in pc.getTransceivers()
+            if transceiver.receiver.transport is not None
+        ]
+        try:
+            stats = await pc.getStats()
+            inbound = [
+                {
+                    "mid": report.mid,
+                    "kind": report.kind,
+                    "packetsReceived": report.packetsReceived,
+                    "bytesReceived": report.bytesReceived,
+                }
+                for report in stats.values()
+                if report.type == "inbound-rtp"
+            ]
+        except Exception:
+            inbound = ["stats unavailable"]
+        logger.error(
+            "SFU subscriber connection timed out (ICE=%s, peer=%s, DTLS=%s, roles=%s, inboundRtp=%s)",
+            pc.iceConnectionState,
+            pc.connectionState,
+            transports,
+            [
+                {
+                    "mid": transceiver.mid,
+                    "role": getattr(transceiver.receiver.transport, "_role", None),
+                    "state": transceiver.receiver.transport.state,
+                }
+                for transceiver in pc.getTransceivers()
+                if transceiver.receiver.transport is not None
+            ],
+            inbound,
+        )
         raise
     if pc.connectionState != "connected":
         raise RuntimeError(f"SFU subscriber ended in state {pc.connectionState} (ICE={pc.iceConnectionState})")
 
 
 async def run():
-    sources = {name: FrameSource() for name in ("cam0", "cam1")}
+    requested_tracks = tuple(
+        name.strip()
+        for name in os.getenv("SFU_SUBSCRIBE_TRACKS", "cam0,cam1").split(",")
+        if name.strip()
+    )
+    if not requested_tracks or any(name not in {"cam0", "cam1"} for name in requested_tracks):
+        raise ValueError("SFU_SUBSCRIBE_TRACKS must contain cam0 and/or cam1")
+    sources = {name: FrameSource() for name in requested_tracks}
     pipelines = []
     threads = []
     pc = None
     publisher_id = subscriber_id = None
     try:
         base = load_config_from_env()
-        for index, name in enumerate(("cam0", "cam1")):
+        for index, name in enumerate(requested_tracks):
             config = type(base)(**{**base.__dict__, "pipeline_id": f"primary-stream-{index + 1}",
                 "pipeline_type": "primary", "stream_url": f"webrtc://{name}",
                 "output_stream_url": os.getenv(f"STREAM_{index + 1}_OUTPUT_URL")})
@@ -194,7 +298,7 @@ async def run():
 
         publication = signaling("POST", "/api/sfu/publish")
         publisher_id = publication["session_id"]
-        subscription = await create_subscription_with_retry(publisher_id)
+        subscription = await create_subscription_with_retry(publisher_id, tracks=requested_tracks)
         subscriber_id = subscription["subscriber_session_id"]
         track_names = {str(track["mid"]): track["trackName"] for track in subscription.get("tracks", [])
                        if track.get("mid") is not None and track.get("trackName") in sources}
@@ -238,19 +342,25 @@ async def run():
             asyncio.create_task(consume())
 
         logger.info("SFU subscriber remote SDP received; tracks advertised: %s", track_names)
+        log_redacted_sdp_transport("remote-offer", subscription["sessionDescription"]["sdp"])
         await pc.setRemoteDescription(RTCSessionDescription(**subscription["sessionDescription"]))
         await pc.setLocalDescription(await pc.createAnswer())
+        log_redacted_sdp_transport("local-answer", pc.localDescription.sdp)
+        log_dtls_roles(pc)
         logger.info("SFU subscriber local SDP answer created; ICE gathering=%s", pc.iceGatheringState)
         await wait_for_ice(pc)
         logger.info("SFU subscriber ICE gathering complete")
-        signaling("PUT", f"/api/sfu/subscribe/{subscriber_id}/answer",
-                  json={"sessionDescription": {"type": pc.localDescription.type, "sdp": pc.localDescription.sdp}})
+        answer_result = signaling(
+            "PUT", f"/api/sfu/subscribe/{subscriber_id}/answer",
+            json={"sessionDescription": {"type": pc.localDescription.type, "sdp": pc.localDescription.sdp}},
+        )
+        logger.info("SFU subscriber renegotiation accepted by Pi API: %s", answer_result)
         await wait_for_connection(pc)
         logger.info("Direct SFU frames feeding YOLO cam0 and cam1; no RTSP input bridge")
         while True:
             await asyncio.sleep(5)
             refresh_session_context(pipelines)
-            for name, thread in zip(("cam0", "cam1"), threads):
+            for name, thread in zip(requested_tracks, threads):
                 if not thread.is_alive():
                     raise RuntimeError(
                         f"ML pipeline thread for {name} exited; check preceding pipeline error"
