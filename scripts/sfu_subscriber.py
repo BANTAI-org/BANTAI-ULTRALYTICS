@@ -3,12 +3,64 @@ import asyncio
 import logging
 import os
 import subprocess
+from collections import defaultdict
 
 import requests
 from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("sfu-subscriber")
+
+
+def enable_dtls_datagram_tracing():
+    """Log DTLS datagram direction and size without recording packet contents."""
+    from aiortc import rtcdtlstransport
+
+    original_write_ssl = rtcdtlstransport.RTCDtlsTransport._write_ssl
+    original_recv_next = rtcdtlstransport.RTCDtlsTransport._recv_next
+
+    async def traced_write_ssl(transport):
+        ice_transport = transport.transport
+        original_send = ice_transport._send
+
+        async def traced_send(data):
+            logger.info(
+                "DTLS datagram sent: role=%s state=%s bytes=%d",
+                getattr(transport, "_role", None), transport.state, len(data),
+            )
+            return await original_send(data)
+
+        ice_transport._send = traced_send
+        try:
+            await original_write_ssl(transport)
+        finally:
+            ice_transport._send = original_send
+
+    async def traced_recv_next(transport):
+        ice_transport = transport.transport
+        original_recv = ice_transport._recv
+
+        async def traced_recv():
+            data = await original_recv()
+            logger.info(
+                "DTLS datagram received: role=%s state=%s bytes=%d",
+                getattr(transport, "_role", None), transport.state, len(data),
+            )
+            return data
+
+        ice_transport._recv = traced_recv
+        try:
+            await original_recv_next(transport)
+        finally:
+            ice_transport._recv = original_recv
+
+    rtcdtlstransport.RTCDtlsTransport._write_ssl = traced_write_ssl
+    rtcdtlstransport.RTCDtlsTransport._recv_next = traced_recv_next
+    logger.warning("DTLS datagram tracing enabled; packet contents are not logged")
+
+
+if os.getenv("SFU_DTLS_DATAGRAM_TRACE", "0").strip().lower() in {"1", "true", "yes", "on"}:
+    enable_dtls_datagram_tracing()
 
 PI_API_URL = os.environ["PI_API_URL"].rstrip("/")
 ACCESS_CLIENT_ID = os.environ["CF_ACCESS_CLIENT_ID"]
@@ -46,6 +98,7 @@ async def main():
     }
     pc = RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(urls=["stun:stun.cloudflare.com:3478"])]))
     writers = {}
+    frame_counts = defaultdict(int)
 
     @pc.on("track")
     def on_track(track):
@@ -55,6 +108,7 @@ async def main():
         if not name:
             logger.error("Received SFU track without a known camera mapping")
             return
+        logger.info("Received SFU video track: camera=%s id=%s", name, track.id)
         process = subprocess.Popen([
             "ffmpeg", "-hide_banner", "-loglevel", "warning", "-f", "rawvideo",
             "-pix_fmt", "bgr24", "-video_size", "1280x720", "-framerate", "30",
@@ -68,6 +122,9 @@ async def main():
         try:
             while True:
                 frame = await track.recv()
+                frame_counts[name] += 1
+                if frame_counts[name] == 1 or frame_counts[name] % 100 == 0:
+                    logger.info("SFU video frames received: camera=%s count=%d", name, frame_counts[name])
                 image = frame.to_ndarray(format="bgr24")
                 if process.poll() is not None:
                     raise RuntimeError(f"FFmpeg bridge exited for {name}")
@@ -85,7 +142,7 @@ async def main():
             json={"sessionDescription": {"type": pc.localDescription.type, "sdp": pc.localDescription.sdp}},
         )
         await wait_for_connection(pc)
-        logger.info("Subscribed; tracks publishing to %s/cam0 and %s/cam1", RTSP_BASE_URL, RTSP_BASE_URL)
+        logger.info("Subscriber connected; awaiting video frames, RTSP base=%s", RTSP_BASE_URL)
         await asyncio.Future()
     finally:
         await pc.close()
